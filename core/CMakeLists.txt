@@ -27,6 +27,7 @@ add_library(vise_offline_core STATIC
     src/near_hook.cpp
     src/objective_text.cpp
     src/native_registry.cpp
+    src/native_stub.cpp
     src/native_tracer.cpp
     src/object_spawn.cpp
     src/offline_core.cpp

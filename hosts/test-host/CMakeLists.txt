@@ -256,6 +256,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.fault_guard COMMAND vise_fault_guard_tests)
     set_tests_properties(vise.offline.core.fault_guard PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_native_stub_tests native_stub_tests.cpp)
+    target_link_libraries(vise_native_stub_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_native_stub_tests)
+    add_test(NAME vise.offline.core.native_stub COMMAND vise_native_stub_tests)
+    set_tests_properties(vise.offline.core.native_stub PROPERTIES TIMEOUT 15)
+
     add_executable(vise_hardening_regression_tests hardening_regression_tests.cpp)
     target_link_libraries(vise_hardening_regression_tests PRIVATE vise::offline_core ${CMAKE_DL_LIBS})
     vise_offline_warnings(vise_hardening_regression_tests)
