@@ -24,6 +24,7 @@ enum class NativeStubCheck : std::uint8_t {
     no_jump,    // no `js` right after the compare, or it leaves the image
     no_hash,    // the jump target holds no `mov r64, imm64`
     other_hash, // the hash block holds a different hash (in NativeStubResult::hash)
+    not_function_start, // a catalog RVA inside a .pdata function, past its start
 };
 
 struct NativeStubResult {
@@ -42,6 +43,24 @@ NativeStubResult read_native_stub_hash(const std::uint8_t* entry,
                                        const std::uint8_t* image_end,
                                        std::uint64_t expected_hash,
                                        const std::uint8_t* function_end = nullptr) noexcept;
+
+// Reads the handler a native catalog lists at `rva`, bounded so that a wrong
+// RVA just before a real handler cannot take that handler's compare and hash:
+// - an RVA that starts a .pdata function is read up to that function's end;
+// - an RVA inside a .pdata function, past its start, is no handler start and
+//   is rejected (not_function_start);
+// - an RVA outside every .pdata function (a leaf function without unwind
+//   data) is read up to the start of the next .pdata function.
+// `pdata` points to the image's IMAGE_RUNTIME_FUNCTION_ENTRY table (12-byte
+// entries sorted by BeginAddress, as the PE format requires). Without one
+// (null or 0 entries) the read is bounded only by the image, as before.
+// Callers reading live game memory wrap this in invoke_guarded.
+NativeStubResult read_catalog_native_stub(const std::uint8_t* image_begin,
+                                          std::uint32_t image_size,
+                                          std::uint32_t rva,
+                                          std::uint64_t expected_hash,
+                                          const void* pdata,
+                                          std::size_t pdata_count) noexcept;
 
 // A short reason for logs, e.g. "no handler compare in the first 80 bytes".
 const char* native_stub_check_reason(NativeStubCheck check) noexcept;

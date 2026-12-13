@@ -536,18 +536,20 @@ void log_game_ui_message(void*, const char* text) noexcept
 }
 
 struct VerifyNativeHandlerContext {
-    const uint8_t* entry = nullptr;
     const uint8_t* image_begin = nullptr;
-    const uint8_t* image_end = nullptr;
+    uint32_t image_size = 0u;
+    uint32_t rva = 0u;
     uint64_t expected_hash = 0u;
+    const void* pdata = nullptr;
+    std::size_t pdata_count = 0u;
     vise::core::NativeStubResult result{};
 };
 
 void verify_native_handler_thunk(void* user)
 {
     auto& ctx = *static_cast<VerifyNativeHandlerContext*>(user);
-    ctx.result = vise::core::read_native_stub_hash(
-        ctx.entry, ctx.image_begin, ctx.image_end, ctx.expected_hash);
+    ctx.result = vise::core::read_catalog_native_stub(
+        ctx.image_begin, ctx.image_size, ctx.rva, ctx.expected_hash, ctx.pdata, ctx.pdata_count);
 }
 
 struct NativeHandlerCheck {
@@ -560,23 +562,26 @@ struct NativeHandlerCheck {
     }
 };
 
-NativeHandlerCheck verify_gta6_native_handler(const void* handler_addr,
-                                              uint64_t image_base,
+// Checks that the catalog's RVA starts the handler for expected_hash. pdata is
+// the image's .pdata table (nullptr when it could not be read), which bounds
+// the read to the function at the RVA.
+NativeHandlerCheck verify_gta6_native_handler(uint64_t image_base,
                                               uint32_t image_size,
-                                              uint64_t expected_hash) noexcept
+                                              uint32_t rva,
+                                              uint64_t expected_hash,
+                                              const void* pdata,
+                                              std::size_t pdata_count) noexcept
 {
     NativeHandlerCheck check{};
-    if (!handler_addr || image_base == 0u || image_size == 0u || expected_hash == 0u)
+    if (image_base == 0u || image_size == 0u || expected_hash == 0u)
         return check;
-    const auto* image_begin =
-        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(image_base));
-    VerifyNativeHandlerContext ctx{
-        static_cast<const uint8_t*>(handler_addr),
-        image_begin,
-        image_begin + image_size,
-        expected_hash,
-        {},
-    };
+    VerifyNativeHandlerContext ctx{};
+    ctx.image_begin = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(image_base));
+    ctx.image_size = image_size;
+    ctx.rva = rva;
+    ctx.expected_hash = expected_hash;
+    ctx.pdata = pdata;
+    ctx.pdata_count = pdata_count;
     const auto report = vise::core::invoke_guarded(verify_native_handler_thunk, &ctx);
     check.faulted = report.faulted;
     check.stub = ctx.result;
@@ -3702,6 +3707,26 @@ private:
                     skipped_samples.push_back(label);
                 }
             };
+            // The .pdata table bounds each catalog handler to its own function.
+            const void* catalog_pdata = nullptr;
+            std::size_t catalog_pdata_count = 0u;
+            {
+                PdataDirectoryContext dir_ctx{};
+                dir_ctx.image_begin =
+                    reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(matched_base));
+                dir_ctx.image_size = match->identity.image_size;
+                const auto dir_report =
+                    vise::core::invoke_guarded(read_pdata_directory_thunk, &dir_ctx);
+                if (!dir_report.faulted && dir_ctx.valid) {
+                    catalog_pdata = dir_ctx.image_begin + dir_ctx.exception_rva;
+                    catalog_pdata_count = static_cast<std::size_t>(dir_ctx.exception_size) /
+                                          sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+                } else {
+                    log(VISE_LOG_WARN,
+                        "native handler verification: no readable .pdata, catalog handlers "
+                        "are checked without function bounds");
+                }
+            }
             for (const auto& map : native_maps) {
                 if (!map.build.empty() && map.build != matched_profile->build)
                     continue;
@@ -3719,10 +3744,12 @@ private:
                     void* handler_addr =
                         reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + *entry.rva));
                     const NativeHandlerCheck handler_check =
-                        verify_gta6_native_handler(handler_addr,
-                                                   matched_base,
+                        verify_gta6_native_handler(matched_base,
                                                    match->identity.image_size,
-                                                   entry.hash);
+                                                   *entry.rva,
+                                                   entry.hash,
+                                                   catalog_pdata,
+                                                   catalog_pdata_count);
                     if (!handler_check.verified()) {
                         if (handler_check.faulted) {
                             note_skipped_native(entry, "fault reading handler");

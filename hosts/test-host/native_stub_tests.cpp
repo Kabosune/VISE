@@ -13,6 +13,7 @@ using vise::core::native_stub_check_reason;
 using vise::core::native_stub_compare_window;
 using vise::core::NativeStubCheck;
 using vise::core::NativeStubResult;
+using vise::core::read_catalog_native_stub;
 using vise::core::read_native_stub_hash;
 
 #define CHECK(...)                                                                 \
@@ -148,6 +149,75 @@ bool test_reasons_tell_failures_apart()
     return true;
 }
 
+// .pdata entries as the image stores them: BeginAddress, EndAddress, UnwindInfoAddress.
+struct PdataEntry {
+    std::uint32_t begin = 0u;
+    std::uint32_t end = 0u;
+    std::uint32_t unwind = 0u;
+};
+static_assert(sizeof(PdataEntry) == 12u);
+
+template <std::size_t N>
+NativeStubResult read_catalog(const FakeImage& image,
+                              std::uint32_t rva,
+                              const std::array<PdataEntry, N>& pdata)
+{
+    return read_catalog_native_stub(image.begin(), static_cast<std::uint32_t>(image.bytes.size()),
+                                    rva, follow_and_converse_hash, pdata.data(), pdata.size());
+}
+
+// Review of #260: a catalog RVA 64 to 79 bytes before a real handler reached
+// that handler's compare through the 80-byte window and was registered in its
+// place. Here 64 bytes of another function start at rva 16 and the handler,
+// compare first, at rva 80.
+bool test_catalog_rva_before_a_handler_is_rejected()
+{
+    const FakeImage image(64u);
+    constexpr std::uint32_t wrong_rva = handler_offset;
+    constexpr std::uint32_t handler_rva = handler_offset + 64u;
+
+    // Both are .pdata functions: the wrong one ends where the handler starts.
+    const std::array<PdataEntry, 2> both{{{wrong_rva, handler_rva, 0u}, {handler_rva, 110u, 0u}}};
+    CHECK(read_catalog(image, wrong_rva, both).check == NativeStubCheck::no_compare);
+    const NativeStubResult real = read_catalog(image, handler_rva, both);
+    CHECK(real.check == NativeStubCheck::matched);
+    CHECK(real.hash == follow_and_converse_hash);
+
+    // The wrong one is a leaf without .pdata: the next function's start bounds it.
+    const std::array<PdataEntry, 1> handler_only{{{handler_rva, 110u, 0u}}};
+    CHECK(read_catalog(image, wrong_rva, handler_only).check == NativeStubCheck::no_compare);
+
+    // An RVA inside a function is not a handler start.
+    const std::array<PdataEntry, 1> one_function{{{wrong_rva, 110u, 0u}}};
+    CHECK(read_catalog(image, handler_rva, one_function).check ==
+          NativeStubCheck::not_function_start);
+    CHECK(std::string_view(native_stub_check_reason(NativeStubCheck::not_function_start)) ==
+          "rva is inside another function");
+    return true;
+}
+
+bool test_catalog_handler_with_compare_at_byte_64()
+{
+    // The 1.0.2.1 TASK_FOLLOW_AND_CONVERSE_WITH_PED layout, as its own .pdata function.
+    const FakeImage image(64u);
+    const std::array<PdataEntry, 1> pdata{{{handler_offset, 110u, 0u}}};
+    CHECK(read_catalog(image, handler_offset, pdata).check == NativeStubCheck::matched);
+
+    // A leaf handler without .pdata, with the next function after its jump.
+    const std::array<PdataEntry, 1> later{{{110u, 118u, 0u}}};
+    CHECK(read_catalog(image, handler_offset, later).check == NativeStubCheck::matched);
+
+    // No .pdata at all: bounded by the image only, as before.
+    CHECK(read_catalog_native_stub(image.begin(), static_cast<std::uint32_t>(image.bytes.size()),
+                                   handler_offset, follow_and_converse_hash, nullptr, 0u)
+              .check == NativeStubCheck::matched);
+    CHECK(read_catalog_native_stub(image.begin(), static_cast<std::uint32_t>(image.bytes.size()),
+                                   static_cast<std::uint32_t>(image.bytes.size()),
+                                   follow_and_converse_hash, nullptr, 0u)
+              .check == NativeStubCheck::no_compare);
+    return true;
+}
+
 bool test_rejects_bad_arguments()
 {
     const FakeImage image(0u);
@@ -171,6 +241,10 @@ int main()
     if (!test_function_end_bounds_the_compare())
         return 1;
     if (!test_reasons_tell_failures_apart())
+        return 1;
+    if (!test_catalog_rva_before_a_handler_is_rejected())
+        return 1;
+    if (!test_catalog_handler_with_compare_at_byte_64())
         return 1;
     if (!test_rejects_bad_arguments())
         return 1;

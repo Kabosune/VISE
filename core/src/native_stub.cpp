@@ -106,6 +106,64 @@ NativeStubResult read_native_stub_hash(const std::uint8_t* entry,
     return result;
 }
 
+NativeStubResult read_catalog_native_stub(const std::uint8_t* image_begin,
+                                          std::uint32_t image_size,
+                                          std::uint32_t rva,
+                                          std::uint64_t expected_hash,
+                                          const void* pdata,
+                                          std::size_t pdata_count) noexcept
+{
+    if (!image_begin || rva >= image_size)
+        return NativeStubResult{};
+    const std::uint8_t* image_end = image_begin + image_size;
+    const std::uint8_t* entry = image_begin + rva;
+    if (!pdata || pdata_count == 0u)
+        return read_native_stub_hash(entry, image_begin, image_end, expected_hash);
+
+    // IMAGE_RUNTIME_FUNCTION_ENTRY: BeginAddress, EndAddress, UnwindInfoAddress.
+    const auto* table = static_cast<const std::uint8_t*>(pdata);
+    constexpr std::size_t entry_size = 12u;
+    const auto begin_at = [table](std::size_t index) noexcept {
+        std::uint32_t value = 0u;
+        std::memcpy(&value, table + index * entry_size, sizeof(value));
+        return value;
+    };
+    const auto end_at = [table](std::size_t index) noexcept {
+        std::uint32_t value = 0u;
+        std::memcpy(&value, table + index * entry_size + 4u, sizeof(value));
+        return value;
+    };
+
+    // First entry that begins after rva; the one before it is the candidate.
+    std::size_t lo = 0u;
+    std::size_t hi = pdata_count;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2u;
+        if (begin_at(mid) <= rva)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+
+    std::uint32_t end_rva = (lo < pdata_count) ? begin_at(lo) : image_size;
+    if (lo > 0u) {
+        const std::uint32_t prev_begin = begin_at(lo - 1u);
+        const std::uint32_t prev_end = end_at(lo - 1u);
+        if (prev_begin == rva) {
+            if (prev_end > rva)
+                end_rva = prev_end;
+        } else if (rva < prev_end) {
+            NativeStubResult inside{};
+            inside.check = NativeStubCheck::not_function_start;
+            return inside;
+        }
+    }
+    if (end_rva > image_size)
+        end_rva = image_size;
+    return read_native_stub_hash(entry, image_begin, image_end, expected_hash,
+                                 image_begin + end_rva);
+}
+
 static_assert(native_stub_compare_window == 80u, "native_stub_check_reason names the window size");
 
 const char* native_stub_check_reason(NativeStubCheck check) noexcept
@@ -116,6 +174,7 @@ const char* native_stub_check_reason(NativeStubCheck check) noexcept
     case NativeStubCheck::no_jump:    return "no jump to a hash block after the handler compare";
     case NativeStubCheck::no_hash:    return "no hash in the handler's hash block";
     case NativeStubCheck::other_hash: return "stub hash mismatch";
+    case NativeStubCheck::not_function_start: return "rva is inside another function";
     }
     return "unknown";
 }
